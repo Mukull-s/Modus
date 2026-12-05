@@ -2,6 +2,7 @@ import request from 'supertest';
 import type { Express } from 'express';
 import { createApp } from '../../src/api/app';
 import { prisma } from '../../src/lib/prisma';
+import { clearWorkerHeartbeat, writeWorkerHeartbeat } from '../../src/lib/redis';
 import { ensureDefaultPolicy } from '../../src/services/policies.service';
 import { processAuditRun } from '../../src/services/audits.service';
 import { MockSemanticEvaluator } from '../../src/providers';
@@ -338,5 +339,150 @@ describe('replay (I9)', () => {
     const originalAfter = await prisma.auditRun.findUniqueOrThrow({ where: { id: originalId } });
     expect(originalAfter.verdict).toBe(original.verdict);
     expect(originalAfter.executionStatus).toBe(original.executionStatus);
+  });
+});
+
+describe('GET /api/v1/audits, /api/v1/audits/metrics, and worker health', () => {
+  it('handles empty datasets accurately on audits list and metrics', async () => {
+    const emptyList = await request(app).get('/api/v1/audits').expect(200);
+    expect(emptyList.body.items).toEqual([]);
+    expect(emptyList.body.pagination).toEqual({ page: 1, pageSize: 20, total: 0, totalPages: 0 });
+
+    const emptyMetrics = await request(app).get('/api/v1/audits/metrics?window=24h').expect(200);
+    expect(emptyMetrics.body.calls.total).toBe(0);
+    expect(emptyMetrics.body.audits.total).toBe(0);
+    expect(emptyMetrics.body.verdicts).toEqual({
+      PASSED: 0,
+      FLAGGED: 0,
+      NEEDS_REVIEW: 0,
+      INCONCLUSIVE: 0,
+      finalizedTotal: 0,
+    });
+    expect(emptyMetrics.body.compliance.ratePercent).toBeNull();
+    expect(emptyMetrics.body.throughput.buckets.length).toBeGreaterThanOrEqual(24);
+  });
+
+  it('filters, searches, and deterministically paginates GET /api/v1/audits', async () => {
+    const passCall = await ingest(uniqueKey('aud-pass'), payloadFor(compliantTurns, { sourceReference: 'ref-alpha' })).expect(201);
+    const flagCall = await ingest(
+      uniqueKey('aud-flag'),
+      payloadFor(
+        turnsFrom([
+          ['AGENT', 'This call is recorded.'],
+          ['CUSTOMER', 'Will I be approved?'],
+          ['AGENT', 'You are guaranteed approval today.'],
+          ['CUSTOMER', 'Ok.'],
+        ]),
+        { sourceReference: 'ref-beta' },
+      ),
+    ).expect(201);
+    const queuedCall = await ingest(uniqueKey('aud-queue'), payloadFor(compliantTurns, { sourceReference: 'ref-gamma' })).expect(201);
+
+    const passAuditId = passCall.body.auditRuns[0].id as string;
+    const flagAuditId = flagCall.body.auditRuns[0].id as string;
+    const queuedAuditId = queuedCall.body.auditRuns[0].id as string;
+
+    await processAuditRun(passAuditId, { evaluator: new MockSemanticEvaluator('compliant') });
+    await processAuditRun(flagAuditId, { evaluator: new MockSemanticEvaluator('compliant') });
+
+    const page1 = await request(app).get('/api/v1/audits?page=1&pageSize=2').expect(200);
+    const page2 = await request(app).get('/api/v1/audits?page=2&pageSize=2').expect(200);
+    expect(page1.body.pagination.total).toBe(3);
+    expect(page1.body.items).toHaveLength(2);
+    expect(page2.body.items).toHaveLength(1);
+    expect(page1.body.items.map((x: { id: string }) => x.id)).not.toContain(page2.body.items[0].id);
+
+    const flaggedOnly = await request(app).get('/api/v1/audits?verdict=FLAGGED').expect(200);
+    expect(flaggedOnly.body.items).toHaveLength(1);
+    expect(flaggedOnly.body.items[0].id).toBe(flagAuditId);
+
+    const queuedOnly = await request(app).get('/api/v1/audits?executionStatus=QUEUED').expect(200);
+    expect(queuedOnly.body.items).toHaveLength(1);
+    expect(queuedOnly.body.items[0].id).toBe(queuedAuditId);
+
+    const bySearch = await request(app).get('/api/v1/audits?search=ref-alpha').expect(200);
+    expect(bySearch.body.items).toHaveLength(1);
+    expect(bySearch.body.items[0].id).toBe(passAuditId);
+
+    const byPolicy = await request(app)
+      .get(`/api/v1/audits?policyVersionId=${passCall.body.policyVersion.id}`)
+      .expect(200);
+    expect(byPolicy.body.pagination.total).toBe(3);
+
+    const futureStart = new Date(Date.now() + 60_000).toISOString();
+    const emptyWindow = await request(app)
+      .get(`/api/v1/audits?executedAfter=${encodeURIComponent(futureStart)}`)
+      .expect(200);
+    expect(emptyWindow.body.items).toEqual([]);
+  });
+
+  it('computes verdict metrics and transparent compliance denominator accurately', async () => {
+    const c1 = await ingest(uniqueKey('m-pass')).expect(201);
+    const c2 = await ingest(
+      uniqueKey('m-flag'),
+      payloadFor(
+        turnsFrom([
+          ['AGENT', 'This call is recorded.'],
+          ['AGENT', 'You are guaranteed approval.'],
+        ]),
+      ),
+    ).expect(201);
+    const c3 = await ingest(uniqueKey('m-review')).expect(201);
+    const c4 = await ingest(uniqueKey('m-inc')).expect(201);
+
+    await processAuditRun(c1.body.auditRuns[0].id, { evaluator: new MockSemanticEvaluator('compliant') });
+    await processAuditRun(c2.body.auditRuns[0].id, { evaluator: new MockSemanticEvaluator('compliant') });
+    await processAuditRun(c3.body.auditRuns[0].id, { evaluator: new MockSemanticEvaluator('ambiguous') });
+    await processAuditRun(c4.body.auditRuns[0].id, { evaluator: new MockSemanticEvaluator('timeout'), maxAttempts: 1 });
+
+    const metrics = await request(app).get('/api/v1/audits/metrics?window=24h').expect(200);
+    expect(metrics.body.calls.total).toBe(4);
+    expect(metrics.body.audits.completed).toBe(3);
+    expect(metrics.body.audits.partial).toBe(1);
+    expect(metrics.body.verdicts).toEqual({
+      PASSED: 1,
+      FLAGGED: 1,
+      NEEDS_REVIEW: 1,
+      INCONCLUSIVE: 1,
+      finalizedTotal: 4,
+    });
+    // PASSED (1) / finalizedTotal (4) = 25.0%, never counting NEEDS_REVIEW or INCONCLUSIVE as PASSED.
+    expect(metrics.body.compliance.ratePercent).toBe(25);
+    expect(metrics.body.compliance.decisiveRatePercent).toBe(50);
+
+    await request(app).get('/api/v1/audits/metrics?window=invalid').expect(400);
+
+    // Date boundary: backdate a fresh queued call + audit run by 3 days (non-terminal rows allow timestamp setup),
+    // then verify 24h excludes it while 7d includes it.
+    const oldCall = await ingest(uniqueKey('m-old')).expect(201);
+    const threeDaysAgo = new Date(Date.now() - 3 * 24 * 60 * 60 * 1_000);
+    await prisma.$executeRaw`UPDATE "calls" SET received_at = ${threeDaysAgo} WHERE id = ${oldCall.body.call.id}::uuid`;
+    await prisma.$executeRaw`UPDATE "audit_runs" SET created_at = ${threeDaysAgo} WHERE id = ${oldCall.body.auditRuns[0].id}::uuid`;
+
+    const m24 = await request(app).get('/api/v1/audits/metrics?window=24h').expect(200);
+    const m7d = await request(app).get('/api/v1/audits/metrics?window=7d').expect(200);
+    expect(m24.body.calls.total).toBe(4);
+    expect(m24.body.audits.total).toBe(4);
+    expect(m7d.body.calls.total).toBe(5);
+    expect(m7d.body.audits.total).toBe(5);
+  });
+
+  it('reports active vs expired worker heartbeat and auditQueue counts on /api/v1/health', async () => {
+    await clearWorkerHeartbeat();
+    const withoutWorker = await request(app).get('/api/v1/health').expect(200);
+    expect(withoutWorker.body.checks.worker.ok).toBe(false);
+    expect(withoutWorker.body.checks.worker.status).toBe('unavailable');
+    expect(withoutWorker.body.auditQueue).toBeDefined();
+
+    await writeWorkerHeartbeat(15);
+    const withWorker = await request(app).get('/api/v1/health').expect(200);
+    expect(withWorker.body.checks.worker.ok).toBe(true);
+    expect(withWorker.body.checks.worker.status).toBe('operational');
+    expect(withWorker.body.checks.worker.lastSeenAt).toBeTruthy();
+
+    await clearWorkerHeartbeat();
+    const expired = await request(app).get('/api/v1/health').expect(200);
+    expect(expired.body.checks.worker.ok).toBe(false);
+    expect(expired.body.checks.worker.status).toBe('unavailable');
   });
 });
