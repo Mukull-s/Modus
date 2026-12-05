@@ -62,3 +62,45 @@ export async function closeRedis(): Promise<void> {
     }
   }
 }
+
+export interface WorkerHeartbeatStatus {
+  ok: boolean;
+  status: 'operational' | 'unavailable';
+  lastSeenAt: string | null;
+}
+
+export function workerHeartbeatKey(): string {
+  return `${getEnv().REDIS_QUEUE_PREFIX}:worker:heartbeat`;
+}
+
+export async function writeWorkerHeartbeat(ttlSeconds = 15): Promise<void> {
+  const redis = getRedis();
+  const payload = JSON.stringify({ aliveAt: new Date().toISOString() });
+  await redis.set(workerHeartbeatKey(), payload, 'EX', ttlSeconds);
+}
+
+export async function clearWorkerHeartbeat(): Promise<void> {
+  const redis = getRedis();
+  await redis.del(workerHeartbeatKey());
+}
+
+export async function readWorkerHeartbeat(timeoutMs = 1_000): Promise<WorkerHeartbeatStatus> {
+  const redis = getRedis();
+  try {
+    const raw = await Promise.race([
+      redis.get(workerHeartbeatKey()),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('redis heartbeat timeout')), timeoutMs)),
+    ]);
+    if (!raw) {
+      return { ok: false, status: 'unavailable', lastSeenAt: null };
+    }
+    const parsed = JSON.parse(raw) as { aliveAt?: unknown };
+    return {
+      ok: true,
+      status: 'operational',
+      lastSeenAt: typeof parsed.aliveAt === 'string' ? parsed.aliveAt : null,
+    };
+  } catch {
+    return { ok: false, status: 'unavailable', lastSeenAt: null };
+  }
+}
