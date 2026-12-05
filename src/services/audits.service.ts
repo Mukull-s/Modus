@@ -1106,3 +1106,395 @@ export async function replayAuditRun(originalId: string) {
     return replay;
   });
 }
+
+export interface AuditListFilters {
+  verdict?: ComplianceVerdict;
+  executionStatus?: AuditExecutionStatus;
+  policyVersionId?: string;
+  search?: string;
+  executedAfter?: Date;
+  executedBefore?: Date;
+}
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export async function listAudits(filters: AuditListFilters, skip: number, take: number) {
+  const search = filters.search?.trim();
+  const isUuidSearch = search ? UUID_REGEX.test(search) : false;
+
+  const where: Prisma.AuditRunWhereInput = {
+    ...(filters.verdict ? { verdict: filters.verdict } : {}),
+    ...(filters.executionStatus ? { executionStatus: filters.executionStatus } : {}),
+    ...(filters.policyVersionId ? { policyVersionId: filters.policyVersionId } : {}),
+    ...(filters.executedAfter || filters.executedBefore
+      ? {
+          createdAt: {
+            ...(filters.executedAfter ? { gte: filters.executedAfter } : {}),
+            ...(filters.executedBefore ? { lte: filters.executedBefore } : {}),
+          },
+        }
+      : {}),
+    ...(search
+      ? {
+          OR: [
+            ...(isUuidSearch ? [{ id: search }, { callId: search }] : []),
+            { call: { is: { sourceReference: { contains: search, mode: 'insensitive' } } } },
+            { call: { is: { idempotencyKey: { contains: search, mode: 'insensitive' } } } },
+          ],
+        }
+      : {}),
+  };
+
+  const [items, total] = await Promise.all([
+    prisma.auditRun.findMany({
+      where,
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      skip,
+      take,
+      select: {
+        id: true,
+        callId: true,
+        policyVersionId: true,
+        executionStatus: true,
+        verdict: true,
+        coveragePercent: true,
+        mandatoryChecksTotal: true,
+        mandatoryChecksCovered: true,
+        replayOfRunId: true,
+        evaluatorName: true,
+        evaluatorVersion: true,
+        attempt: true,
+        startedAt: true,
+        completedAt: true,
+        createdAt: true,
+        failureCode: true,
+        call: {
+          select: {
+            id: true,
+            source: true,
+            sourceReference: true,
+            status: true,
+            receivedAt: true,
+          },
+        },
+        policyVersion: {
+          select: {
+            id: true,
+            version: true,
+            status: true,
+            policy: { select: { id: true, key: true, name: true } },
+          },
+        },
+        _count: { select: { findings: true, reviewDecisions: true } },
+      },
+    }),
+    prisma.auditRun.count({ where }),
+  ]);
+
+  return { items, total };
+}
+
+export type MetricsWindow = '24h' | '7d' | '30d' | 'all';
+
+export interface AuditMetricsResponse {
+  window: {
+    key: MetricsWindow;
+    from: string | null;
+    to: string;
+    previousFrom: string | null;
+    previousTo: string | null;
+  };
+  calls: {
+    total: number;
+    previousTotal: number | null;
+  };
+  audits: {
+    total: number;
+    completed: number;
+    partial: number;
+    failed: number;
+    queued: number;
+    running: number;
+    retryWait: number;
+    cancelled: number;
+    previousCompleted: number | null;
+  };
+  verdicts: {
+    PASSED: number;
+    FLAGGED: number;
+    NEEDS_REVIEW: number;
+    INCONCLUSIVE: number;
+    finalizedTotal: number;
+  };
+  compliance: {
+    ratePercent: number | null;
+    decisiveRatePercent: number | null;
+    denominatorLabel: string;
+  };
+  throughput: {
+    granularity: 'hour' | 'day';
+    measuredAuditsPerSecond: number;
+    buckets: Array<{ timestamp: string; count: number }>;
+  };
+}
+
+function windowBounds(windowKey: MetricsWindow, now: Date) {
+  const to = now;
+  if (windowKey === 'all') {
+    return { from: null, to, previousFrom: null, previousTo: null, granularity: 'day' as const };
+  }
+  const durationMs =
+    windowKey === '24h'
+      ? 24 * 60 * 60 * 1_000
+      : windowKey === '7d'
+        ? 7 * 24 * 60 * 60 * 1_000
+        : 30 * 24 * 60 * 60 * 1_000;
+  const from = new Date(to.getTime() - durationMs);
+  const previousTo = from;
+  const previousFrom = new Date(from.getTime() - durationMs);
+  const granularity = windowKey === '24h' ? ('hour' as const) : ('day' as const);
+  return { from, to, previousFrom, previousTo, granularity };
+}
+
+export async function getAuditMetrics(
+  windowKey: MetricsWindow,
+  now: Date = new Date(),
+): Promise<AuditMetricsResponse> {
+  const bounds = windowBounds(windowKey, now);
+  const callWhere: Prisma.CallWhereInput = bounds.from
+    ? { receivedAt: { gte: bounds.from, lte: bounds.to } }
+    : {};
+  const auditWhere: Prisma.AuditRunWhereInput = bounds.from
+    ? { createdAt: { gte: bounds.from, lte: bounds.to } }
+    : {};
+
+  const [
+    callsTotal,
+    prevCallsTotal,
+    statusGroups,
+    verdictGroups,
+    prevCompletedCount,
+  ] = await Promise.all([
+    prisma.call.count({ where: callWhere }),
+    bounds.previousFrom && bounds.previousTo
+      ? prisma.call.count({
+          where: { receivedAt: { gte: bounds.previousFrom, lt: bounds.previousTo } },
+        })
+      : Promise.resolve(null),
+    prisma.auditRun.groupBy({
+      by: ['executionStatus'],
+      where: auditWhere,
+      _count: { _all: true },
+    }),
+    prisma.auditRun.groupBy({
+      by: ['verdict'],
+      where: {
+        ...auditWhere,
+        verdict: { not: null },
+      },
+      _count: { _all: true },
+    }),
+    bounds.previousFrom && bounds.previousTo
+      ? prisma.auditRun.count({
+          where: {
+            createdAt: { gte: bounds.previousFrom, lt: bounds.previousTo },
+            executionStatus: 'COMPLETED',
+          },
+        })
+      : Promise.resolve(null),
+  ]);
+
+  const byStatus: Record<AuditExecutionStatus, number> = {
+    QUEUED: 0,
+    RUNNING: 0,
+    RETRY_WAIT: 0,
+    COMPLETED: 0,
+    PARTIAL: 0,
+    FAILED: 0,
+    CANCELLED: 0,
+  };
+  let totalAudits = 0;
+  for (const row of statusGroups) {
+    byStatus[row.executionStatus] = row._count._all;
+    totalAudits += row._count._all;
+  }
+
+  const verdicts: Record<ComplianceVerdict, number> = {
+    PASSED: 0,
+    FLAGGED: 0,
+    NEEDS_REVIEW: 0,
+    INCONCLUSIVE: 0,
+  };
+  for (const row of verdictGroups) {
+    if (row.verdict) {
+      verdicts[row.verdict] = row._count._all;
+    }
+  }
+
+  const finalizedTotal =
+    verdicts.PASSED + verdicts.FLAGGED + verdicts.NEEDS_REVIEW + verdicts.INCONCLUSIVE;
+  const decisiveTotal = verdicts.PASSED + verdicts.FLAGGED;
+
+  const ratePercent =
+    finalizedTotal > 0 ? Math.round((verdicts.PASSED / finalizedTotal) * 1000) / 10 : null;
+  const decisiveRatePercent =
+    decisiveTotal > 0 ? Math.round((verdicts.PASSED / decisiveTotal) * 1000) / 10 : null;
+
+  let buckets: Array<{ timestamp: string; count: number }> = [];
+  let granularity: 'hour' | 'day' = bounds.granularity;
+  let measuredAuditsPerSecond = 0;
+
+  if (bounds.from) {
+    const step = granularity === 'hour' ? '1 hour' : '1 day';
+    const rows = await prisma.$queryRaw<Array<{ bucket: Date; count: number }>>`
+      SELECT gs.bucket AS bucket, COALESCE(COUNT(a.id), 0)::int AS count
+      FROM generate_series(
+        date_trunc(${granularity}, ${bounds.from}::timestamptz),
+        date_trunc(${granularity}, ${bounds.to}::timestamptz),
+        ${step}::interval
+      ) AS gs(bucket)
+      LEFT JOIN "audit_runs" a
+        ON date_trunc(${granularity}, a.completed_at) = gs.bucket
+        AND a.completed_at >= ${bounds.from}::timestamptz
+        AND a.completed_at <= ${bounds.to}::timestamptz
+        AND a.execution_status IN ('COMPLETED', 'PARTIAL', 'FAILED')
+      GROUP BY gs.bucket
+      ORDER BY gs.bucket ASC
+    `;
+    buckets = rows.map((row) => ({
+      timestamp: row.bucket.toISOString(),
+      count: Number(row.count),
+    }));
+    const completedTotalInWindow = buckets.reduce((sum, item) => sum + item.count, 0);
+    const spanSeconds = Math.max(1, (bounds.to.getTime() - bounds.from.getTime()) / 1_000);
+    measuredAuditsPerSecond = Math.round((completedTotalInWindow / spanSeconds) * 1000) / 1000;
+  } else {
+    const spanRows = await prisma.$queryRaw<
+      Array<{ min_at: Date | null; max_at: Date | null; total: number }>
+    >`
+      SELECT
+        MIN(completed_at) AS min_at,
+        MAX(completed_at) AS max_at,
+        COUNT(*)::int AS total
+      FROM "audit_runs"
+      WHERE completed_at IS NOT NULL
+        AND execution_status IN ('COMPLETED', 'PARTIAL', 'FAILED')
+    `;
+    const span = spanRows[0];
+    if (span && span.min_at && span.max_at && span.total > 0) {
+      const spanMs = Math.max(1_000, span.max_at.getTime() - span.min_at.getTime());
+      granularity = spanMs <= 48 * 60 * 60 * 1_000 ? 'hour' : 'day';
+      const step = granularity === 'hour' ? '1 hour' : '1 day';
+      const rows = await prisma.$queryRaw<Array<{ bucket: Date; count: number }>>`
+        SELECT gs.bucket AS bucket, COALESCE(COUNT(a.id), 0)::int AS count
+        FROM generate_series(
+          date_trunc(${granularity}, ${span.min_at}::timestamptz),
+          date_trunc(${granularity}, ${span.max_at}::timestamptz),
+          ${step}::interval
+        ) AS gs(bucket)
+        LEFT JOIN "audit_runs" a
+          ON date_trunc(${granularity}, a.completed_at) = gs.bucket
+          AND a.execution_status IN ('COMPLETED', 'PARTIAL', 'FAILED')
+        GROUP BY gs.bucket
+        ORDER BY gs.bucket ASC
+      `;
+      buckets = rows.map((row) => ({
+        timestamp: row.bucket.toISOString(),
+        count: Number(row.count),
+      }));
+      measuredAuditsPerSecond =
+        Math.round((Number(span.total) / Math.max(1, spanMs / 1_000)) * 1000) / 1000;
+    }
+  }
+
+  return {
+    window: {
+      key: windowKey,
+      from: bounds.from ? bounds.from.toISOString() : null,
+      to: bounds.to.toISOString(),
+      previousFrom: bounds.previousFrom ? bounds.previousFrom.toISOString() : null,
+      previousTo: bounds.previousTo ? bounds.previousTo.toISOString() : null,
+    },
+    calls: {
+      total: callsTotal,
+      previousTotal: prevCallsTotal,
+    },
+    audits: {
+      total: totalAudits,
+      completed: byStatus.COMPLETED,
+      partial: byStatus.PARTIAL,
+      failed: byStatus.FAILED,
+      queued: byStatus.QUEUED,
+      running: byStatus.RUNNING,
+      retryWait: byStatus.RETRY_WAIT,
+      cancelled: byStatus.CANCELLED,
+      previousCompleted: prevCompletedCount,
+    },
+    verdicts: {
+      ...verdicts,
+      finalizedTotal,
+    },
+    compliance: {
+      ratePercent,
+      decisiveRatePercent,
+      denominatorLabel: 'PASSED / finalized audits (PASSED + FLAGGED + NEEDS_REVIEW + INCONCLUSIVE)',
+    },
+    throughput: {
+      granularity,
+      measuredAuditsPerSecond,
+      buckets,
+    },
+  };
+}
+
+export interface AuditQueueCounts {
+  queued: number;
+  running: number;
+  retryWait: number;
+  failed: number;
+  partial: number;
+  completed: number;
+  cancelled: number;
+}
+
+export async function countAuditRunsByStatus(): Promise<AuditQueueCounts> {
+  const groups = await prisma.auditRun.groupBy({
+    by: ['executionStatus'],
+    _count: { _all: true },
+  });
+  const counts: AuditQueueCounts = {
+    queued: 0,
+    running: 0,
+    retryWait: 0,
+    failed: 0,
+    partial: 0,
+    completed: 0,
+    cancelled: 0,
+  };
+  for (const group of groups) {
+    switch (group.executionStatus) {
+      case 'QUEUED':
+        counts.queued = group._count._all;
+        break;
+      case 'RUNNING':
+        counts.running = group._count._all;
+        break;
+      case 'RETRY_WAIT':
+        counts.retryWait = group._count._all;
+        break;
+      case 'FAILED':
+        counts.failed = group._count._all;
+        break;
+      case 'PARTIAL':
+        counts.partial = group._count._all;
+        break;
+      case 'COMPLETED':
+        counts.completed = group._count._all;
+        break;
+      case 'CANCELLED':
+        counts.cancelled = group._count._all;
+        break;
+    }
+  }
+  return counts;
+}
