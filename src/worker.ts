@@ -2,7 +2,7 @@ import { Worker, type Job } from 'bullmq';
 import { getEnv } from './config/env';
 import { logger } from './lib/logger';
 import { prisma } from './lib/prisma';
-import { closeRedis, createQueueConnection } from './lib/redis';
+import { clearWorkerHeartbeat, closeRedis, createQueueConnection, writeWorkerHeartbeat } from './lib/redis';
 import { processAuditRun } from './services/audits.service';
 import { reconcileOutboxAndRuns, dispatchOutboxBatch } from './services/outbox.service';
 import {
@@ -87,6 +87,18 @@ async function main(): Promise<void> {
   void dispatchTick();
   void reconcileTick();
 
+  const heartbeatTick = async (): Promise<void> => {
+    if (stopped) return;
+    try {
+      await writeWorkerHeartbeat(15);
+    } catch (error) {
+      workerLogger.warn({ err: error }, 'failed to publish worker heartbeat');
+    } finally {
+      if (!stopped) setTimeout(() => void heartbeatTick(), 5_000);
+    }
+  };
+  void heartbeatTick();
+
   workerLogger.info(
     {
       queue: AUDIT_QUEUE_NAME,
@@ -112,6 +124,7 @@ async function main(): Promise<void> {
 
     await worker.close().catch(() => undefined);
     await queue.close().catch(() => undefined);
+    await clearWorkerHeartbeat().catch(() => undefined);
     await prisma.$disconnect().catch(() => undefined);
     await closeRedis().catch(() => undefined);
     clearTimeout(forceExit);
