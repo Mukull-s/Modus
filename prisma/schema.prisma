@@ -1,0 +1,369 @@
+// Modus database schema.
+//
+// PostgreSQL is the authoritative source of truth. Redis/BullMQ is queue
+// transport only. Completed audit runs, published policy versions, audit
+// events, and review decisions are append-only; database triggers in the
+// initial migration enforce those invariants even if application code is bypassed.
+
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "debian-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum CallStatus {
+  RECEIVED
+  VALIDATED
+  PERSISTED
+  REJECTED
+}
+
+enum AuditExecutionStatus {
+  QUEUED
+  RUNNING
+  RETRY_WAIT
+  COMPLETED
+  PARTIAL
+  FAILED
+  CANCELLED
+}
+
+enum ComplianceVerdict {
+  PASSED
+  FLAGGED
+  NEEDS_REVIEW
+  INCONCLUSIVE
+}
+
+enum PolicyVersionStatus {
+  DRAFT
+  PUBLISHED
+  RETIRED
+}
+
+enum Severity {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum EvaluationMode {
+  DETERMINISTIC
+  SEMANTIC
+  COMBINED
+}
+
+enum EvaluationStatus {
+  PASS
+  FAIL
+  AMBIGUOUS
+  ERROR
+  SKIPPED
+}
+
+enum FindingSource {
+  DETERMINISTIC
+  SEMANTIC
+}
+
+enum FindingStatus {
+  CONFIRMED
+}
+
+enum ProviderStatus {
+  SUCCESS
+  TIMEOUT
+  RATE_LIMIT
+  PROVIDER_ERROR
+  MALFORMED_OUTPUT
+  INVALID_EVIDENCE
+}
+
+enum OutboxStatus {
+  PENDING
+  DISPATCHING
+  DISPATCHED
+  FAILED
+}
+
+enum ReviewDecisionType {
+  CONFIRM
+  OVERRIDE_PASS
+  OVERRIDE_FLAG
+  ESCALATE
+}
+
+model Call {
+  id                  String     @id @default(uuid()) @db.Uuid
+  idempotencyKey      String     @unique @map("idempotency_key") @db.VarChar(200)
+  requestHash         String     @map("request_hash") @db.Char(64)
+  sourceReference     String?    @map("source_reference") @db.VarChar(500)
+  source              String?    @db.VarChar(100)
+  status              CallStatus @default(RECEIVED)
+  transcript          Json
+  canonicalTranscript String     @map("canonical_transcript") @db.Text
+  transcriptHash      String     @map("transcript_hash") @db.Char(64)
+  metadata            Json       @default("{}")
+  callStartedAt       DateTime?  @map("call_started_at") @db.Timestamptz(3)
+  callEndedAt         DateTime?  @map("call_ended_at") @db.Timestamptz(3)
+  receivedAt          DateTime   @default(now()) @map("received_at") @db.Timestamptz(3)
+  createdAt           DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt           DateTime   @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  auditRuns   AuditRun[]
+  auditEvents AuditEvent[]
+  evidence    Evidence[]
+
+  @@index([status, receivedAt])
+  @@index([transcriptHash])
+  @@map("calls")
+}
+
+model Policy {
+  id          String   @id @default(uuid()) @db.Uuid
+  key         String   @unique @db.VarChar(100)
+  name        String   @db.VarChar(200)
+  description String?  @db.Text
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  versions PolicyVersion[]
+
+  @@map("policies")
+}
+
+model PolicyVersion {
+  id          String              @id @default(uuid()) @db.Uuid
+  policyId    String              @map("policy_id") @db.Uuid
+  version     Int
+  status      PolicyVersionStatus @default(DRAFT)
+  contentHash String              @map("content_hash") @db.Char(64)
+  effectiveAt DateTime            @map("effective_at") @db.Timestamptz(3)
+  publishedAt DateTime?           @map("published_at") @db.Timestamptz(3)
+  createdAt   DateTime            @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  policy    Policy        @relation(fields: [policyId], references: [id], onDelete: Restrict)
+  checks    PolicyCheck[]
+  auditRuns AuditRun[]
+
+  @@unique([policyId, version])
+  @@index([status, effectiveAt])
+  @@map("policy_versions")
+}
+
+model PolicyCheck {
+  id                  String         @id @default(uuid()) @db.Uuid
+  policyVersionId     String         @map("policy_version_id") @db.Uuid
+  checkKey            String         @map("check_key") @db.VarChar(64)
+  description         String         @db.VarChar(500)
+  severity            Severity
+  mandatory           Boolean        @default(true)
+  mode                EvaluationMode
+  rule                Json?
+  semanticInstruction String?        @map("semantic_instruction") @db.Text
+  sortOrder           Int            @default(0) @map("sort_order")
+
+  policyVersion PolicyVersion @relation(fields: [policyVersionId], references: [id], onDelete: Cascade)
+
+  @@unique([policyVersionId, checkKey])
+  @@index([policyVersionId, sortOrder])
+  @@map("policy_checks")
+}
+
+model AuditRun {
+  id                     String               @id @default(uuid()) @db.Uuid
+  callId                 String               @map("call_id") @db.Uuid
+  policyVersionId        String               @map("policy_version_id") @db.Uuid
+  executionStatus        AuditExecutionStatus @default(QUEUED) @map("execution_status")
+  verdict                ComplianceVerdict?
+  coveragePercent        Float                @default(0) @map("coverage_percent")
+  mandatoryChecksTotal   Int                  @map("mandatory_checks_total")
+  mandatoryChecksCovered Int                  @default(0) @map("mandatory_checks_covered")
+  replayOfRunId          String?              @map("replay_of_run_id") @db.Uuid
+  deduplicationKey       String?              @unique @map("deduplication_key") @db.VarChar(200)
+  evaluatorName          String               @map("evaluator_name") @db.VarChar(100)
+  evaluatorVersion       String               @map("evaluator_version") @db.VarChar(50)
+  promptVersion          String               @map("prompt_version") @db.VarChar(100)
+  configHash             String               @map("config_hash") @db.Char(64)
+  attempt                Int                  @default(0)
+  lockedAt               DateTime?            @map("locked_at") @db.Timestamptz(3)
+  lockToken              String?              @map("lock_token") @db.Uuid
+  startedAt              DateTime?            @map("started_at") @db.Timestamptz(3)
+  completedAt            DateTime?            @map("completed_at") @db.Timestamptz(3)
+  failureCode            String?              @map("failure_code") @db.VarChar(100)
+  failureMessage         String?              @map("failure_message") @db.Text
+  createdAt              DateTime             @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt              DateTime             @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  call            Call               @relation(fields: [callId], references: [id], onDelete: Restrict)
+  policyVersion   PolicyVersion      @relation(fields: [policyVersionId], references: [id], onDelete: Restrict)
+  replayOf        AuditRun?          @relation("AuditReplay", fields: [replayOfRunId], references: [id], onDelete: SetNull)
+  replays         AuditRun[]         @relation("AuditReplay")
+  results         EvaluationResult[]
+  findings        Finding[]
+  providerRuns    ProviderRun[]
+  reviewDecisions ReviewDecision[]
+  auditEvents     AuditEvent[]
+
+  @@index([executionStatus, updatedAt])
+  @@index([callId, createdAt])
+  @@index([verdict])
+  @@index([policyVersionId])
+  @@map("audit_runs")
+}
+
+model EvaluationResult {
+  id            String           @id @default(uuid()) @db.Uuid
+  auditRunId    String           @map("audit_run_id") @db.Uuid
+  checkKey      String           @map("check_key") @db.VarChar(64)
+  mode          EvaluationMode
+  severity      Severity
+  mandatory     Boolean
+  status        EvaluationStatus
+  covered       Boolean
+  reasoning     String?          @db.Text
+  confidence    Float?
+  rawOutput     Json?            @map("raw_output")
+  providerRunId String?          @map("provider_run_id") @db.Uuid
+  evidenceValid Boolean?         @map("evidence_valid")
+  createdAt     DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  auditRun    AuditRun     @relation(fields: [auditRunId], references: [id], onDelete: Cascade)
+  providerRun ProviderRun? @relation(fields: [providerRunId], references: [id], onDelete: SetNull)
+
+  @@unique([auditRunId, checkKey])
+  @@map("evaluation_results")
+}
+
+model ProviderRun {
+  id            String         @id @default(uuid()) @db.Uuid
+  auditRunId    String         @map("audit_run_id") @db.Uuid
+  provider      String         @db.VarChar(100)
+  model         String         @db.VarChar(120)
+  promptVersion String         @map("prompt_version") @db.VarChar(100)
+  configHash    String         @map("config_hash") @db.Char(64)
+  status        ProviderStatus
+  latencyMs     Int            @map("latency_ms")
+  inputTokens   Int?           @map("input_tokens")
+  outputTokens  Int?           @map("output_tokens")
+  errorClass    String?        @map("error_class") @db.VarChar(100)
+  errorMessage  String?        @map("error_message") @db.Text
+  createdAt     DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  auditRun AuditRun           @relation(fields: [auditRunId], references: [id], onDelete: Cascade)
+  results  EvaluationResult[]
+
+  @@index([auditRunId, createdAt])
+  @@map("provider_runs")
+}
+
+model Finding {
+  id                        String        @id @default(uuid()) @db.Uuid
+  auditRunId                String        @map("audit_run_id") @db.Uuid
+  checkKey                  String        @map("check_key") @db.VarChar(64)
+  source                    FindingSource
+  severity                  Severity
+  status                    FindingStatus @default(CONFIRMED)
+  title                     String        @db.VarChar(200)
+  description               String        @db.Text
+  evidenceUnavailableReason String?       @map("evidence_unavailable_reason") @db.Text
+  deduplicationKey          String        @map("deduplication_key") @db.VarChar(200)
+  createdAt                 DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  auditRun AuditRun   @relation(fields: [auditRunId], references: [id], onDelete: Cascade)
+  evidence Evidence[]
+
+  @@unique([auditRunId, deduplicationKey])
+  @@index([auditRunId, severity])
+  @@map("findings")
+}
+
+model Evidence {
+  id              String   @id @default(uuid()) @db.Uuid
+  findingId       String   @map("finding_id") @db.Uuid
+  callId          String   @map("call_id") @db.Uuid
+  turnIndex       Int      @map("turn_index")
+  startOffset     Int      @map("start_offset")
+  endOffset       Int      @map("end_offset")
+  excerpt         String   @db.Text
+  contentHash     String   @map("content_hash") @db.Char(64)
+  valid           Boolean  @default(true)
+  validationError String?  @map("validation_error") @db.Text
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  finding Finding @relation(fields: [findingId], references: [id], onDelete: Cascade)
+  call    Call    @relation(fields: [callId], references: [id], onDelete: Restrict)
+
+  @@index([findingId])
+  @@index([callId])
+  @@map("evidence")
+}
+
+model ReviewDecision {
+  id                       String               @id @default(uuid()) @db.Uuid
+  auditRunId               String               @map("audit_run_id") @db.Uuid
+  reviewerId               String               @map("reviewer_id") @db.VarChar(200)
+  decision                 ReviewDecisionType
+  rationale                String               @db.Text
+  automatedExecutionStatus AuditExecutionStatus @map("automated_execution_status")
+  automatedVerdict         ComplianceVerdict?   @map("automated_verdict")
+  supersedesDecisionId     String?              @map("supersedes_decision_id") @db.Uuid
+  createdAt                DateTime             @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  auditRun     AuditRun         @relation(fields: [auditRunId], references: [id], onDelete: Restrict)
+  supersedes   ReviewDecision?  @relation("ReviewSupersedes", fields: [supersedesDecisionId], references: [id], onDelete: SetNull)
+  supersededBy ReviewDecision[] @relation("ReviewSupersedes")
+
+  @@index([auditRunId, createdAt])
+  @@map("review_decisions")
+}
+
+model AuditEvent {
+  id            String   @id @default(uuid()) @db.Uuid
+  callId        String?  @map("call_id") @db.Uuid
+  auditRunId    String?  @map("audit_run_id") @db.Uuid
+  aggregateType String   @map("aggregate_type") @db.VarChar(50)
+  aggregateId   String   @map("aggregate_id") @db.Uuid
+  eventType     String   @map("event_type") @db.VarChar(100)
+  fromState     String?  @map("from_state") @db.VarChar(50)
+  toState       String?  @map("to_state") @db.VarChar(50)
+  actor         String   @db.VarChar(100)
+  payload       Json     @default("{}")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  call     Call?     @relation(fields: [callId], references: [id], onDelete: SetNull)
+  auditRun AuditRun? @relation(fields: [auditRunId], references: [id], onDelete: SetNull)
+
+  @@index([auditRunId, createdAt])
+  @@index([callId, createdAt])
+  @@index([eventType, createdAt])
+  @@map("audit_events")
+}
+
+model OutboxEvent {
+  id               String       @id @default(uuid()) @db.Uuid
+  aggregateType    String       @map("aggregate_type") @db.VarChar(50)
+  aggregateId      String       @map("aggregate_id") @db.Uuid
+  eventType        String       @map("event_type") @db.VarChar(100)
+  payload          Json
+  jobId            String       @map("job_id") @db.VarChar(200)
+  status           OutboxStatus @default(PENDING)
+  permanentFailure Boolean      @default(false) @map("permanent_failure")
+  attempts         Int          @default(0)
+  availableAt      DateTime     @default(now()) @map("available_at") @db.Timestamptz(3)
+  lockedAt         DateTime?    @map("locked_at") @db.Timestamptz(3)
+  dispatchedAt     DateTime?    @map("dispatched_at") @db.Timestamptz(3)
+  lastError        String?      @map("last_error") @db.Text
+  deduplicationKey String       @unique @map("deduplication_key") @db.VarChar(200)
+  createdAt        DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt        DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([status, availableAt])
+  @@index([aggregateId, eventType])
+  @@map("outbox_events")
+}
