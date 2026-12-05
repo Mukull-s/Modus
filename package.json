@@ -1,0 +1,57 @@
+{
+  "name": "modus",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Modus - AI voice agent safety and invariant verification backend",
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "rimraf dist && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "start": "node dist/server.js",
+    "start:worker": "node dist/worker.js",
+    "dev:api": "tsx watch src/server.ts",
+    "dev:worker": "tsx watch src/worker.ts",
+    "db:generate": "prisma generate",
+    "db:migrate": "prisma migrate deploy",
+    "db:migrate:dev": "prisma migrate dev",
+    "db:seed": "tsx src/scripts/seed.ts",
+    "demo": "tsx src/scripts/demo.ts",
+    "benchmark": "tsx src/scripts/benchmark.ts",
+    "test": "jest --runInBand",
+    "test:unit": "jest --runInBand tests/unit",
+    "test:integration": "jest --runInBand tests/integration",
+    "test:ci": "npm test"
+  },
+  "prisma": {
+    "seed": "tsx src/scripts/seed.ts"
+  },
+  "dependencies": {
+    "@prisma/client": "6.19.3",
+    "bullmq": "5.81.6",
+    "dotenv": "16.6.1",
+    "express": "5.3.0",
+    "ioredis": "5.11.1",
+    "pg": "8.23.1",
+    "pino": "9.14.0",
+    "safe-regex2": "5.1.2",
+    "zod": "3.25.76"
+  },
+  "devDependencies": {
+    "@types/express": "5.0.6",
+    "@types/jest": "29.5.14",
+    "@types/node": "22.20.7",
+    "@types/pg": "8.23.1",
+    "@types/supertest": "7.2.1",
+    "fast-check": "4.11.0",
+    "jest": "29.7.0",
+    "prisma": "6.19.3",
+    "rimraf": "6.1.4",
+    "supertest": "7.3.2",
+    "ts-jest": "29.4.15",
+    "tsx": "4.23.15",
+    "typescript": "5.9.3"
+  }
+}
