@@ -1,9 +1,10 @@
 import { Router } from 'express';
 import { asyncHandler } from '../../lib/asyncHandler';
 import { prisma } from '../../lib/prisma';
-import { pingRedis } from '../../lib/redis';
+import { pingRedis, readWorkerHeartbeat } from '../../lib/redis';
 import { getEnv } from '../../config/env';
 import { countOutboxByStatus } from '../../services/outbox.service';
+import { countAuditRunsByStatus } from '../../services/audits.service';
 
 export const healthRouter = Router();
 
@@ -39,18 +40,21 @@ healthRouter.get(
 healthRouter.get(
   '/',
   asyncHandler(async (_req, res) => {
-    const [database, redis, outbox] = await Promise.all([
+    const [database, redis, worker, outbox, auditQueue] = await Promise.all([
       databaseStatus(),
       pingRedis(),
+      readWorkerHeartbeat(),
       countOutboxByStatus().catch(() => undefined),
+      countAuditRunsByStatus().catch(() => undefined),
     ]);
     const ready = database.ok && redis.ok;
     res.status(ready ? 200 : 503).json({
       status: ready ? 'ok' : 'degraded',
       version: getEnv().APP_VERSION,
       uptimeSeconds: Math.round(process.uptime()),
-      checks: { database, redis },
+      checks: { database, redis, worker },
       outbox: outbox ?? null,
+      auditQueue: auditQueue ?? null,
     });
   }),
 );

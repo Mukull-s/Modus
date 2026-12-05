@@ -5,13 +5,66 @@ import { paginationMeta, paginationSchema, skipTake } from '../../lib/pagination
 import {
   getAuditById,
   getAuditFindings,
+  getAuditMetrics,
+  listAudits,
   replayAuditRun,
+  type AuditListFilters,
   type FindingFilters,
 } from '../../services/audits.service';
 
 export const auditsRouter = Router();
 
 const idSchema = z.string().uuid();
+
+const listAuditsQuerySchema = paginationSchema.extend({
+  verdict: z.enum(['PASSED', 'FLAGGED', 'NEEDS_REVIEW', 'INCONCLUSIVE']).optional(),
+  executionStatus: z
+    .enum(['QUEUED', 'RUNNING', 'RETRY_WAIT', 'COMPLETED', 'PARTIAL', 'FAILED', 'CANCELLED'])
+    .optional(),
+  policyVersionId: z.string().uuid().optional(),
+  search: z.string().trim().min(1).max(200).optional(),
+  executedAfter: z
+    .string()
+    .refine((value) => !Number.isNaN(Date.parse(value)), 'executedAfter must be an ISO-8601 timestamp')
+    .optional(),
+  executedBefore: z
+    .string()
+    .refine((value) => !Number.isNaN(Date.parse(value)), 'executedBefore must be an ISO-8601 timestamp')
+    .optional(),
+});
+
+const metricsQuerySchema = z.object({
+  window: z.enum(['24h', '7d', '30d', 'all']).default('24h'),
+});
+
+auditsRouter.get(
+  '/',
+  asyncHandler(async (req, res) => {
+    const query = listAuditsQuerySchema.parse(req.query);
+    const pagination = { page: query.page, pageSize: query.pageSize };
+    const filters: AuditListFilters = {
+      ...(query.verdict ? { verdict: query.verdict } : {}),
+      ...(query.executionStatus ? { executionStatus: query.executionStatus } : {}),
+      ...(query.policyVersionId ? { policyVersionId: query.policyVersionId } : {}),
+      ...(query.search ? { search: query.search } : {}),
+      ...(query.executedAfter ? { executedAfter: new Date(query.executedAfter) } : {}),
+      ...(query.executedBefore ? { executedBefore: new Date(query.executedBefore) } : {}),
+    };
+    const { skip, take } = skipTake(pagination);
+    const { items, total } = await listAudits(filters, skip, take);
+    res.json({ items, pagination: paginationMeta(pagination, total) });
+  }),
+);
+
+// Registered before /:id so "metrics" is never treated as a UUID parameter.
+auditsRouter.get(
+  '/metrics',
+  asyncHandler(async (req, res) => {
+    const query = metricsQuerySchema.parse(req.query);
+    const metrics = await getAuditMetrics(query.window);
+    res.json(metrics);
+  }),
+);
 
 auditsRouter.get(
   '/:id',
